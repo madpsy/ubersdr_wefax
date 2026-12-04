@@ -49,15 +49,15 @@ func NewFIRFilter(bandwidth Bandwidth) *FIRFilter {
 	}
 }
 
+// lpfCoeff holds the low pass filter coefficients from ACfax.
+var lpfCoeff = [3][17]float64{
+	{-7, -18, -15, 11, 56, 116, 177, 223, 240, 223, 177, 116, 56, 11, -15, -18, -7}, // Narrow
+	{0, -18, -38, -39, 0, 83, 191, 284, 320, 284, 191, 83, 0, -39, -38, -18, 0},     // Middle
+	{6, 20, 7, -42, -74, -12, 159, 353, 440, 353, 159, -12, -74, -42, 7, 20, 6},     // Wide
+}
+
 // Apply applies the FIR filter to a sample
 func (f *FIRFilter) Apply(sample float64) float64 {
-	// Low pass filter coefficients from ACfax
-	lpfCoeff := [3][17]float64{
-		{-7, -18, -15, 11, 56, 116, 177, 223, 240, 223, 177, 116, 56, 11, -15, -18, -7}, // Narrow
-		{0, -18, -38, -39, 0, 83, 191, 284, 320, 284, 191, 83, 0, -39, -38, -18, 0},     // Middle
-		{6, 20, 7, -42, -74, -12, 159, 353, 440, 353, 159, -12, -74, -42, 7, 20, 6},     // Wide
-	}
-
 	coeff := lpfCoeff[f.bandwidth]
 
 	f.buffer[f.current] = sample
@@ -140,6 +140,19 @@ type WEFAXDecoder struct {
 	phasingSkipData  int
 	havePhasing      bool
 
+	// The stages in decoder_opt.go (nil when not configured)
+	weighted *weightedDemod
+	tones    *toneDetector
+	comb     *combDetector
+
+	soft     *softDemod
+	meter    *snrMeter
+	lineData []uint8 // what the picture is drawn from: demodData, or soft's output
+
+	// Sum of the phasing lines, sample by sample (nil unless AveragedPhasing)
+	phasingSum   []float64
+	phasingCount int
+
 	// Control
 	autoStopped bool
 	autoStarted bool
@@ -162,6 +175,48 @@ type WEFAXConfig struct {
 	UsePhasing               bool      `json:"use_phasing"`
 	AutoStop                 bool      `json:"auto_stop"`
 	AutoStart                bool      `json:"auto_start"`
+
+	// The stages in decoder_opt.go. DefaultWEFAXConfig turns on the two that
+	// the sensitivity harness and recordings off air showed to be worth
+	// having; with all three at zero the decoder is the original ACfax-derived
+	// one, which the harness keeps as its baseline.
+
+	// PreFilterHz replaces the fixed pre-detection filter taps with a low-pass
+	// of this one-sided width designed for the stream's sample rate.
+	PreFilterHz float64 `json:"pre_filter_hz"`
+	// VideoSmoothPx is the length, in pixels, of the window the demodulator
+	// takes its power-weighted frequency over.
+	VideoSmoothPx float64 `json:"video_smooth_px"`
+	// RobustTones replaces the per-line START/STOP threshold with a test
+	// against neighbouring frequencies taken over several lines. It should
+	// not be turned off while PreFilterHz is set: the narrower filter makes
+	// noise look enough like a tone to the original test to start pictures.
+	RobustTones bool `json:"robust_tones"`
+	// AudioTones adds a second START/STOP test that works on the audio
+	// spectrum, which keeps finding the tones some 9 dB further into noise.
+	// It is in addition to RobustTones, never instead of it, and needs
+	// PreFilterHz, whose baseband it reads.
+	AudioTones bool `json:"audio_tones"`
+	// AveragedPhasing finds the phasing pulse in the average of the phasing
+	// lines, where the original finds it in each line and takes the median.
+	AveragedPhasing bool `json:"averaged_phasing"`
+	// SoftDemod blends in the weak-signal demodulator as the measured SNR
+	// falls: none of it above SoftFullDB+SoftBlendDB, all of it below
+	// SoftFullDB. (The SNR is the demodulator's own estimate, in its filter's
+	// bandwidth.) It delays the picture by one line and needs PreFilterHz.
+	// SoftStay is the chance that the grey level carries over from one
+	// baseband sample to the next, SoftVertical the weight given to the
+	// evidence of the lines above and below.
+	SoftDemod    bool    `json:"soft_demod"`
+	SoftFullDB   float64 `json:"soft_full_db"`
+	SoftBlendDB  float64 `json:"soft_blend_db"`
+	SoftStay     float64 `json:"soft_stay"`
+	SoftVertical float64 `json:"soft_vertical"`
+	// SoftGamma darkens the weak-signal demodulator's greys (1 leaves them).
+	// Its output is the expected grey level, so a thin black line it is only
+	// half sure of comes out mid-grey; raising that to a power above 1 keeps
+	// such a line dark at the cost of a little more speckle.
+	SoftGamma float64 `json:"soft_gamma"`
 }
 
 // DefaultWEFAXConfig returns default configuration
@@ -178,6 +233,16 @@ func DefaultWEFAXConfig() WEFAXConfig {
 		UsePhasing:               true,
 		AutoStop:                 true,
 		AutoStart:                true,
+		PreFilterHz:              800,
+		RobustTones:              true,
+		AudioTones:               true,
+		AveragedPhasing:          true,
+		SoftDemod:                true,
+		SoftFullDB:               0,
+		SoftBlendDB:              7,
+		SoftStay:                 0.90,
+		SoftVertical:             0.5,
+		SoftGamma:                2,
 	}
 }
 
@@ -226,6 +291,31 @@ func NewWEFAXDecoder(sampleRate int, config WEFAXConfig) *WEFAXDecoder {
 	d.height = 256
 	d.imgData = make([]uint8, d.imageWidth*d.height*d.imageColors)
 	d.outImage = make([]uint8, d.imageWidth*d.imageColors)
+
+	if config.PreFilterHz > 0 || config.VideoSmoothPx > 0 {
+		smooth := int(math.Round(config.VideoSmoothPx * float64(d.samplesPerLine) / float64(d.imageWidth)))
+		d.weighted = newWeightedDemod(d.samplesPerSecNom, d.carrier, d.deviation,
+			lpfCoeff[config.Bandwidth][:], config.PreFilterHz, smooth)
+	}
+	if config.AveragedPhasing {
+		d.phasingSum = make([]float64, d.samplesPerLine)
+	}
+	if config.RobustTones {
+		d.tones = newToneDetector(d.samplesPerSecNom, d.samplesPerLine,
+			float64(d.startIOC576Frequency), float64(d.stopFrequency))
+		if config.AudioTones && d.weighted != nil {
+			d.comb = newCombDetector(d.samplesPerSecNom, d.samplesPerLine, d.weighted)
+		}
+	}
+
+	if config.SoftDemod && d.weighted != nil {
+		if d.weighted.tapDecim == 0 {
+			d.weighted.tapDecim = int(math.Max(1, math.Floor(d.samplesPerSecNom/3000)))
+		}
+		d.meter = newSNRMeter(d.samplesPerSecNom, d.weighted)
+		d.soft = newSoftDemod(d.samplesPerSecNom, d.deviation, d.samplesPerLine, d.weighted.tapDecim,
+			config.SoftStay, config.SoftVertical, config.SoftFullDB, config.SoftBlendDB, config.SoftGamma)
+	}
 
 	d.lineIncrFrac = float64(d.imageWidth) / (math.Pi * 576)
 	d.sampleRateRatio = d.samplesPerSecFrac / d.samplesPerSecNom
@@ -327,6 +417,11 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 	const phasingSkipLines = 2
 
 	d.demodulateData()
+	d.lineData = d.demodData
+	if d.soft != nil {
+		d.meter.line(d.samples[:d.samplesPerLine], d.weighted.tap)
+		d.lineData = d.soft.push(d.weighted.tap, d.demodData, d.meter)
+	}
 
 	var lineType HeaderType
 	if d.skipHeaderDetection {
@@ -336,7 +431,18 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 		if bufferLen > 3000 {
 			bufferLen = 3000
 		}
-		lineType = d.detectLineType(d.demodData, bufferLen)
+		if d.tones != nil {
+			lineType = d.tones.line(d.demodData)
+			if d.comb != nil {
+				// Always fed, so its window is current; consulted only when
+				// the picture-domain test sees nothing.
+				if t := d.comb.line(d.weighted.tap); lineType == HeaderImage {
+					lineType = t
+				}
+			}
+		} else {
+			lineType = d.detectLineType(d.demodData, bufferLen)
+		}
 	}
 
 	if lineType == d.lastType && lineType != HeaderImage {
@@ -353,7 +459,9 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 		leewayLines := 4
 		threshold := d.startStopLength*d.lpm/60 - leewayLines
 
-		if d.typeCount >= threshold {
+		// The robust detector has already integrated over several lines, so
+		// what it reports needs no further run of agreeing lines.
+		if d.typeCount >= threshold || d.tones != nil {
 			if lineType == HeaderStart {
 				// When autoStart is enabled and we are already decoding (autoStarted==true),
 				// this is a false positive from the tone detector — image content can
@@ -375,6 +483,10 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 					d.phasingLinesLeft = d.phasingLines
 					d.phasingSkipData = 0
 					d.havePhasing = false
+					for i := range d.phasingSum {
+						d.phasingSum[i] = 0
+					}
+					d.phasingCount = 0
 					if d.autoStopped {
 						d.autoStopped = false
 						log.Printf("[WEFAX] Auto-stop cleared at line %d", d.imageLine)
@@ -401,6 +513,12 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 
 	if d.usePhasing && d.phasingLinesLeft > 0 && d.phasingLinesLeft <= d.phasingLines-phasingSkipLines {
 		d.phasingPos[d.phasingLinesLeft-1] = d.faxPhasingLinePosition(d.demodData)
+		if d.phasingSum != nil {
+			for i, v := range d.demodData[:d.samplesPerLine] {
+				d.phasingSum[i] += float64(v)
+			}
+			d.phasingCount++
+		}
 	}
 
 	if d.usePhasing && lineType == HeaderImage && d.phasingLinesLeft >= -phasingSkipLines {
@@ -411,14 +529,25 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 			tenPct := percentile(d.phasingPos[:d.phasingLines-phasingSkipLines], 10)
 			ninetyPct := percentile(d.phasingPos[:d.phasingLines-phasingSkipLines], 90)
 
+			ok := true
 			if (ninetyPct - tenPct) > d.samplesPerLine/6 {
 				log.Printf("[WEFAX] Bad phasing data detected, ignoring")
 				d.phasingSkipData = 0
-				d.sendPhasing(resultChan, false)
+				ok = false
 			} else {
 				log.Printf("[WEFAX] Phasing detected: skip=%d pixels", d.phasingSkipData)
-				d.sendPhasing(resultChan, true)
 			}
+			if d.phasingSum != nil && d.phasingCount > 0 {
+				// The averaged lines can place the pulse when the single
+				// lines could not, and say how sure they are. Either way of
+				// being sure is enough to call the picture phased; when
+				// neither is, the averaged position is still the better guess.
+				var z float64
+				d.phasingSkipData, z = averagedPhasingPosition(d.phasingSum)
+				ok = ok || z >= phasingSureZ
+				log.Printf("[WEFAX] Phasing from the average of %d lines: skip=%d samples, pulse %.1f sigma", d.phasingCount, d.phasingSkipData, z)
+			}
+			d.sendPhasing(resultChan, ok)
 		}
 	}
 
@@ -433,7 +562,7 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 		shouldDecode := !d.autoStopped && (!d.autoStart || d.autoStarted)
 
 		if shouldDecode {
-			d.decodeImageLine(d.demodData, resultChan)
+			d.decodeImageLine(d.lineData, resultChan)
 		}
 
 		d.phasingSkipData %= d.samplesPerLine
@@ -450,6 +579,11 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 
 // demodulateData performs FM demodulation
 func (d *WEFAXDecoder) demodulateData() {
+	if d.weighted != nil {
+		d.weighted.process(d.samples[:d.samplesPerLine], d.demodData)
+		return
+	}
+
 	phaseInc := d.carrier / d.samplesPerSecFrac
 	phase := 0.0
 

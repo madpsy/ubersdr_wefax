@@ -13,3 +13,6 @@ images/
 .vscode/
 .idea/
 *.swp
+
+# Off-air recordings for the regression gate (see regression_test.go)
+recordings/

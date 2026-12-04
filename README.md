@@ -13,7 +13,7 @@ UberSDR (remote SDR) --► ubersdr_wefax (Go) --► decoded fax images
 ```
 
 - **`ubersdr_wefax`** — Go service that connects to UberSDR via WebSocket, streams demodulated audio, and runs a built-in WEFAX decoder per channel
-- **WEFAX decoder** — FM demodulation, 17-tap FIR low-pass filter, horizontal phasing, START/STOP tone detection (DFT at 300/450 Hz), grayscale image assembly
+- **WEFAX decoder** — FM demodulation behind a low-pass filter designed for the stream's sample rate, with a second demodulator that takes over as the signal weakens; horizontal phasing; START/STOP tone detection (300/450 Hz, in the audio spectrum and in the demodulated picture); grayscale image assembly
 - **Slant and margin correction** — straightens charts from stations whose line rate is a few ppm off 120 lpm, and unwraps charts whose phasing failed (see below)
 - **Web gallery** — live scrolling fax strip with per-channel selector, gallery of completed images with SNR metadata, audio preview; served on port 6094
 

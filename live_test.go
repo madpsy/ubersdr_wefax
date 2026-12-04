@@ -20,6 +20,7 @@ package main
 // and every START, STOP and saved picture is appended to live.log.
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -239,6 +241,95 @@ func TestLiveCompare(t *testing.T) {
 			defer wg.Done()
 			followChannel(base, label, dir, vs, until, lg)
 		}(label)
+	}
+	wg.Wait()
+}
+
+// TestRecordDirect records frequencies straight from an UberSDR server, one
+// WAV per frequency, through the same client code the program uses. It is for
+// capturing a station on a frequency no instance is following: a stronger
+// frequency carrying the same chart as a weak one gives the weak one's decodes
+// something to be scored against.
+//
+//	WEFAX_DIRECT=ws://host:8080/ws WEFAX_DIRECT_FREQS=3855000,2618500 WEFAX_OUT=dir \
+//	    go test -run TestRecordDirect -v -timeout 0 .
+//
+//	WEFAX_LIVE_MINUTES=n  how long to record (default 60)
+//	WEFAX_DIRECT_PASS     the server's bypass password, if it needs one
+func TestRecordDirect(t *testing.T) {
+	server := os.Getenv("WEFAX_DIRECT")
+	freqs := os.Getenv("WEFAX_DIRECT_FREQS")
+	dir := os.Getenv("WEFAX_OUT")
+	if server == "" || freqs == "" || dir == "" {
+		t.Skip("set WEFAX_DIRECT, WEFAX_DIRECT_FREQS and WEFAX_OUT")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	quietLogs(t)
+	until := time.Now().Add(time.Duration(envInt("WEFAX_LIVE_MINUTES", 60)) * time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), until)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, f := range strings.Split(freqs, ",") {
+		hz, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil {
+			t.Fatalf("frequency %q: %v", f, err)
+		}
+		inst := newInstance(hz, int(DefaultWEFAXConfig().Carrier), "usb", server, os.Getenv("WEFAX_DIRECT_PASS"))
+		go inst.start(ctx)
+		wg.Add(1)
+		go func(inst *instance) {
+			defer wg.Done()
+			var w *os.File
+			var bytes uint32
+			defer func() {
+				if w == nil {
+					return
+				}
+				// Fill in the sizes now that they are known.
+				hdr := make([]byte, 4)
+				binary.LittleEndian.PutUint32(hdr, bytes+36)
+				w.WriteAt(hdr, 4)
+				binary.LittleEndian.PutUint32(hdr, bytes)
+				w.WriteAt(hdr, 40)
+				w.Close()
+			}()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case pcm := <-inst.AudioCh:
+					if w == nil {
+						inst.streamMu.RLock()
+						rate := inst.streamSampleRate
+						inst.streamMu.RUnlock()
+						name := filepath.Join(dir, fmt.Sprintf("%d_%s.wav", inst.freqHz, time.Now().UTC().Format("150405")))
+						var err error
+						if w, err = os.Create(name); err != nil {
+							t.Errorf("%v", err)
+							return
+						}
+						hdr := make([]byte, 44)
+						copy(hdr, "RIFF")
+						copy(hdr[8:], "WAVEfmt ")
+						binary.LittleEndian.PutUint32(hdr[16:], 16)
+						binary.LittleEndian.PutUint16(hdr[20:], 1)
+						binary.LittleEndian.PutUint16(hdr[22:], 1)
+						binary.LittleEndian.PutUint32(hdr[24:], uint32(rate))
+						binary.LittleEndian.PutUint32(hdr[28:], uint32(2*rate))
+						binary.LittleEndian.PutUint16(hdr[32:], 2)
+						binary.LittleEndian.PutUint16(hdr[34:], 16)
+						copy(hdr[36:], "data")
+						w.Write(hdr)
+						t.Logf("%d Hz: recording at %d Hz to %s", inst.freqHz, rate, name)
+					}
+					n, _ := w.Write(pcm)
+					bytes += uint32(n)
+				}
+			}
+		}(inst)
 	}
 	wg.Wait()
 }

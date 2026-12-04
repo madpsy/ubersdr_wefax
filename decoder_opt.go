@@ -346,6 +346,16 @@ const (
 	combSideShare   = 0.07
 	combCentreShare = 0.20
 
+	// A path can spread each of the tone's lines over tens of hertz: GYA on
+	// 4610 kHz one evening put the 1900 Hz line between 1884 and 1917 Hz,
+	// leaving no three bins with more than 4% of the tone's power. Each line
+	// is therefore also measured over +-combSpreadHz, where a line in excess
+	// of combWideRatio times the noise around it counts as clear of it, and
+	// the shares are judged on that measure.
+	combSpreadHz     = 25.0
+	combWideRatio    = 1.0 // excess over the noise, so 2x the noise in all
+	combWideNowRatio = 1.6
+
 	// The lower quartile of the summed noise spectrum over its mean: 0.74 for
 	// white noise, 0.69 measured on the noise of an empty channel.
 	combQuartile  = 0.72
@@ -388,6 +398,7 @@ type combDetector struct {
 	pos    int
 	filled int
 	acc    []float64
+	prefix []float64
 	sorted []float64
 	bandLo int // bins either side of the centre that are examined
 }
@@ -496,35 +507,74 @@ func (c *combDetector) lineFor(z []complex128, startHz, stopHz float64) HeaderTy
 	signal := total - noise*float64(len(c.sorted))
 
 	search := int(combSearchHz / c.binHz)
-	floor := 3 * noise // a tooth is three bins
-	test := func(toneHz float64, needCentre bool) (ratio float64, now bool) {
+	floor := 3 * noise // a narrow tooth is three bins
+	spread := int(combSpreadHz / c.binHz)
+	wideBins := float64(2*spread + 1)
+
+	// Running sums of the summed spectrum, so that a wide tooth costs two
+	// lookups. Index j holds the bins from -bandLo up to j-bandLo-1.
+	c.prefix = c.prefix[:0]
+	run := 0.0
+	c.prefix = append(c.prefix, 0)
+	for k := -c.bandLo; k <= c.bandLo; k++ {
+		run += c.acc[(k+c.n)%c.n]
+		c.prefix = append(c.prefix, run)
+	}
+	span := func(a, b int) float64 { // bins a to b-1
+		return c.prefix[b+c.bandLo] - c.prefix[a+c.bandLo]
+	}
+	// wide returns a line's power over +-spread bins in excess of the noise,
+	// and that noise. The noise is read from either side of the line, out to
+	// three times as far, because the band is not flat: a receiver's filter
+	// and the atmosphere both colour it, and measured against the band's
+	// quietest quarter a wide tooth of nothing but noise can stand well clear.
+	wide := func(k int) (excess, noise float64) {
+		in := span(k-spread, k+spread+1)
+		out := span(k-3*spread, k-spread) + span(k+spread+1, k+3*spread+1)
+		noise = out / float64(4*spread) * wideBins
+		return in - noise, noise
+	}
+
+	test := func(toneHz float64, needCentre bool) (score float64, now bool) {
 		step := int(math.Round(toneHz / c.binHz))
-		if step+search+1 > c.bandLo {
+		if step+search+3*spread+1 > c.bandLo {
 			return 0, false
 		}
 		bestK := 0
 		for k := -search; k <= search; k++ {
 			lo, mid, hi := c.tooth(c.acc, k-step), c.tooth(c.acc, k), c.tooth(c.acc, k+step)
-			side := math.Min(lo, hi)
-			m := side
+			wlo, nlo := wide(k - step)
+			wmid, nmid := wide(k)
+			whi, nhi := wide(k + step)
+
+			// Clear of the noise: either the narrow teeth, for a line as
+			// sharp as it was sent, or the wide ones, for a line the path has
+			// spread over a few tens of hertz.
+			m := math.Min(lo, hi)
+			wideClear := wlo >= combWideRatio*nlo && whi >= combWideRatio*nhi
 			if needCentre {
 				m = math.Min(m, mid)
+				wideClear = wideClear && wmid >= combWideRatio*nmid
 			}
-			if m < combRatio*floor || m/floor <= ratio {
+			if m < combRatio*floor && !wideClear {
 				continue
 			}
+			// Each line's share of the signal is judged on the wide teeth,
+			// which hold all of a line whether or not it has been spread.
 			// The signal power is the band's total less the noise estimate,
 			// and at the bottom of the detector's range that difference is
 			// smaller than the estimate's own error. What the pattern itself
 			// holds is a lower bound that needs no estimate.
-			pattern := (lo - floor) + (hi - floor) + math.Max(mid-floor, 0)
+			pattern := math.Max(wlo, 0) + math.Max(whi, 0) + math.Max(wmid, 0)
 			all := math.Max(signal, pattern)
-			if side-floor < combSideShare*all || (needCentre && mid-floor < combCentreShare*all) {
+			if math.Min(wlo, whi) < combSideShare*all || (needCentre && wmid < combCentreShare*all) {
 				continue
 			}
-			ratio, bestK = m/floor, k
+			if sc := pattern / all; sc > score {
+				score, bestK = sc, k
+			}
 		}
-		if ratio == 0 {
+		if score == 0 {
 			return 0, false
 		}
 		// Is it still there in the newest block?
@@ -533,12 +583,33 @@ func (c *combDetector) lineFor(z []complex128, startHz, stopHz float64) HeaderTy
 		if needCentre {
 			m = math.Min(m, c.tooth(newest, bestK))
 		}
-		return ratio, m >= combNowRatio*floor/combWindow
+		if m >= combNowRatio*floor/combWindow {
+			return score, true
+		}
+		// The same for a spread line: over the wide tooth, against the
+		// newest block's own surroundings.
+		clear := func(k int) bool {
+			var in, out float64
+			for j := k - 3*spread; j <= k+3*spread; j++ {
+				v := newest[(j+c.n)%c.n]
+				if j < k-spread || j > k+spread {
+					out += v
+				} else {
+					in += v
+				}
+			}
+			return in >= combWideNowRatio*out/float64(4*spread)*wideBins
+		}
+		ok := clear(bestK-step) && clear(bestK+step)
+		if needCentre {
+			ok = ok && clear(bestK)
+		}
+		return score, ok
 	}
-	startR, startNow := test(startHz, false)
-	stopR, stopNow := test(stopHz, true)
+	startS, startNow := test(startHz, false)
+	stopS, stopNow := test(stopHz, true)
 	switch {
-	case startNow && (!stopNow || startR >= stopR):
+	case startNow && (!stopNow || startS >= stopS):
 		return HeaderStart
 	case stopNow:
 		return HeaderStop

@@ -833,6 +833,7 @@ function selectRecord(id) {
     <tr><th>Saved</th><td>${fmtTime(rec.saved_at)}</td></tr>
     <tr><th>Duration</th><td>${fmtDuration(rec.started_at, rec.saved_at)}</td></tr>
     <tr><th>Size</th><td>${rec.width} × ${rec.lines} px</td></tr>
+    <tr><th>Lines</th><td>${rec.lines != null ? rec.lines : '—'}</td></tr>
     ${snrRow}`;
 
   // SNR quality bar — drawn into #detail-snr-bar beside the image.

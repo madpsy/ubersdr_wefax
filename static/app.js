@@ -197,6 +197,8 @@ let galleryExhausted = false;
 const QUALITY_STORAGE_KEY = 'wefax-quality-filter';
 const QUALITY_RANK = { garbage: 0, partial: 1, good: 2 };
 const QUALITY_NAME = { garbage: 'Garbage', partial: 'Partly readable', good: 'Good' };
+// Shorter names for the pill on each gallery card, where space is tight.
+const QUALITY_SHORT_NAME = { garbage: 'Garbage', partial: 'Partly', good: 'Good' };
 let qualityFilter = (k => (k in QUALITY_RANK ? k : 'partial'))(localStorage.getItem(QUALITY_STORAGE_KEY));
 
 function passesQualityFilter(rec) {
@@ -205,10 +207,12 @@ function passesQualityFilter(rec) {
 }
 
 // qualityLabelHTML: the coloured class-and-score label, or '' if unscored.
-function qualityLabelHTML(rec) {
+// short picks the card pill's shorter class names.
+function qualityLabelHTML(rec, short = false) {
   if (rec.quality == null || !(rec.quality_class in QUALITY_NAME)) return '';
+  const names = short ? QUALITY_SHORT_NAME : QUALITY_NAME;
   return `<span class="quality-label quality-${rec.quality_class}" title="Share of the picture that is chart rather than noise">` +
-    `${QUALITY_NAME[rec.quality_class]} · ${rec.quality.toFixed(2)}</span>`;
+    `${names[rec.quality_class]} · ${rec.quality.toFixed(2)}</span>`;
 }
 
 // Live canvas
@@ -635,7 +639,7 @@ function buildThumbCard(rec) {
       <div class="thumb-freq">${fmtFreq(rec.freq_hz)}</div>
       <div class="thumb-time">${fmtTime(rec.saved_at)}</div>
       <div class="thumb-size">${rec.width}×${rec.lines}px</div>
-      ${qualityLabelHTML(rec)}
+      ${qualityLabelHTML(rec, true)}
     </div>`;
 
   card.addEventListener('click', () => selectRecord(rec.id));

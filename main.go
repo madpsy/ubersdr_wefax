@@ -61,10 +61,8 @@ func main() {
 		uiPassword  = flag.String("ui-password", envOr("UI_PASSWORD", ""),
 			"Password required for write actions in the web UI (env: UI_PASSWORD; empty = write actions disabled)")
 
-		cleanupPartialDays = flag.Int("cleanup-partial-days", envIntOr("CLEANUP_PARTIAL_DAYS", 7),
-			"Delete partial images (< 95% decoded) older than N days; 0 = disabled (env: CLEANUP_PARTIAL_DAYS)")
-		cleanupSNRDays = flag.Int("cleanup-snr-days", envIntOr("CLEANUP_SNR_DAYS", 7),
-			"Delete low-SNR images (below the passband-SNR threshold, ~5.3 dB avg) older than N days; 0 = disabled (env: CLEANUP_SNR_DAYS)")
+		cleanupGarbageDays = flag.Int("cleanup-garbage-days", envIntOr("CLEANUP_GARBAGE_DAYS", 7),
+			"Delete images classed as garbage (no chart, only noise) older than N days; 0 = disabled (env: CLEANUP_GARBAGE_DAYS)")
 		cleanupAllDays = flag.Int("cleanup-all-days", envIntOr("CLEANUP_ALL_DAYS", 30),
 			"Delete ALL images older than N days regardless of quality; 0 = disabled (env: CLEANUP_ALL_DAYS)")
 	)
@@ -108,8 +106,7 @@ func main() {
 	go store.scoreUnscored()
 
 	// Start background cleanup workers (no-ops when their day threshold is 0).
-	startPartialCleanup(store, *outputDir, *cleanupPartialDays)
-	startSNRCleanup(store, *outputDir, *cleanupSNRDays)
+	startGarbageCleanup(store, *outputDir, *cleanupGarbageDays)
 	startAgeCleanup(store, *outputDir, *cleanupAllDays)
 
 	ctx, cancel := context.WithCancel(context.Background())

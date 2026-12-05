@@ -56,8 +56,7 @@ type imageRecord struct {
 	// which is which.
 	//
 	// 0 means the sidecar predates this field, i.e. the image was recorded
-	// before the version 4 migration and is on the old scale.  See
-	// snrThresholdFor in cleanup.go, which refuses to prune those.
+	// before the version 4 migration and is on the old scale.
 	AudioProtocol int `json:"audio_protocol,omitempty"`
 
 	// Slant and margin correction (align.go).  Line y was moved left by

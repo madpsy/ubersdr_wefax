@@ -79,10 +79,13 @@ type imageRecord struct {
 
 	// Quality is how much of the picture is chart rather than noise, 0 to 1,
 	// and QualityClass the class it falls in (garbage, partial or good); see
-	// quality.go.  Absent until scored: images saved before scoring existed
-	// are scored in the background at startup.
-	Quality      *float64 `json:"quality,omitempty"`
-	QualityClass string   `json:"quality_class,omitempty"`
+	// quality.go.  QualityVersion is the version of the scoring rules that
+	// gave them, absent for version 1.  Images saved before scoring existed,
+	// or scored under older rules, are scored again in the background at
+	// startup.
+	Quality        *float64 `json:"quality,omitempty"`
+	QualityClass   string   `json:"quality_class,omitempty"`
+	QualityVersion int      `json:"quality_version,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -386,15 +389,16 @@ func saveImage(img *inProgressImage, store *imageStore, hub *sseHub) error {
 		LinesDecoded: height,
 		// Stamp the scale the SNR figures are on, so the cleanup worker never
 		// has to infer it. See imageRecord.AudioProtocol.
-		AudioProtocol: pcmv4.ProtocolVersion,
-		Aligned:       store.align,
-		AlignShift:    al.shift,
-		AlignSlant:    al.slant,
-		AlignPPM:      al.ppm,
-		MeasuredPPM:   al.measuredPPM,
-		Phasing:       img.phasing,
-		Quality:       &quality,
-		QualityClass:  qualityClass(quality),
+		AudioProtocol:  pcmv4.ProtocolVersion,
+		Aligned:        store.align,
+		AlignShift:     al.shift,
+		AlignSlant:     al.slant,
+		AlignPPM:       al.ppm,
+		MeasuredPPM:    al.measuredPPM,
+		Phasing:        img.phasing,
+		Quality:        &quality,
+		QualityClass:   qualityClass(quality),
+		QualityVersion: qualityVersion,
 	}
 
 	if err := writeSidecar(filepath.Join(store.outputDir, base+".json"), rec); err != nil {
@@ -431,15 +435,16 @@ func writeSidecar(jsonPath string, rec *imageRecord) error {
 	return nil
 }
 
-// scoreUnscored scores the quality of saved images that have none yet (saved
-// before scoring existed) and rewrites their sidecars.  It reads every such
+// rescoreStale scores the quality of saved images that have no score yet
+// (saved before scoring existed) or one from older scoring rules, and
+// rewrites their sidecars.  It reads every such
 // PNG, so the caller runs it in the background.  Records are replaced rather
 // than changed, since the API may be encoding the old ones meanwhile.
-func (s *imageStore) scoreUnscored() {
+func (s *imageStore) rescoreStale() {
 	s.mu.RLock()
 	var todo []*imageRecord
 	for _, r := range s.records {
-		if r.Quality == nil {
+		if r.Quality == nil || r.QualityVersion < qualityVersion {
 			todo = append(todo, r)
 		}
 	}
@@ -458,6 +463,7 @@ func (s *imageStore) scoreUnscored() {
 		rec := *old
 		rec.Quality = &q
 		rec.QualityClass = qualityClass(q)
+		rec.QualityVersion = qualityVersion
 
 		s.mu.Lock()
 		cur, live := s.byID[rec.ID]

@@ -14,7 +14,10 @@
 //   - A short horizontal blur, so that a thin curved line still meets itself a
 //     few lines further down after drifting sideways.
 //
-// Blank tiles (plain paper) say nothing either way and are left out.
+// Blank tiles (plain paper) say nothing either way and are left out.  Paper
+// counts as blank with a few stray specks on it, which otherwise read as tiles
+// of noise: they cost a perfectly clean DWD schedule page, a third of it
+// paper below the text, 0.37 of its score.
 //
 // The classes were checked against 50 charts from one instance (GYA 4610,
 // DWD 7880 and a weak station on 10555 kHz), each judged by eye: the ten that
@@ -31,9 +34,21 @@ const (
 	qualityBlurR   = 4   // horizontal blur radius in pixels
 	qualityTileCor = 0.3 // correlation a tile needs to count as chart
 
+	// qualityBlankSD is the standard deviation, in grey levels after the
+	// median and blur, below which a tile is blank paper.  The specked paper
+	// on the DWD page measured 0.0 to 0.1, and tiles of noise on garbage
+	// charts 2.7 and up, almost all of them over 16.
+	qualityBlankSD = 2.0
+
 	// qualityPartial and qualityGood divide the score into the classes.
 	qualityPartial = 0.30
 	qualityGood    = 0.75
+
+	// qualityVersion numbers the scoring rules.  Raise it whenever they change
+	// what a picture scores: saved images scored under an older version are
+	// scored again at startup.  1 left only perfectly uniform tiles out as
+	// blank; 2 leaves out specked paper too.
+	qualityVersion = 2
 )
 
 // Quality classes, as stored in the sidecar and offered by the gallery filter.
@@ -150,7 +165,8 @@ func qualityBlur(rows [][]byte, r int) [][]float64 {
 }
 
 // lagCorrelation is the correlation between each line of the tile and the
-// line lag below it.  ok is false when either has no variance (blank paper).
+// line lag below it.  ok is false when either is blank paper, varying less
+// than qualityBlankSD.
 func lagCorrelation(rows [][]float64, y0, y1, x0, x1, lag int) (c float64, ok bool) {
 	var sa, sb, saa, sbb, sab, n float64
 	for y := y0; y+lag < y1; y++ {
@@ -170,7 +186,7 @@ func lagCorrelation(rows [][]float64, y0, y1, x0, x1, lag int) (c float64, ok bo
 	}
 	ma, mb := sa/n, sb/n
 	va, vb := saa/n-ma*ma, sbb/n-mb*mb
-	if va < 1e-9 || vb < 1e-9 {
+	if blank := qualityBlankSD * qualityBlankSD; va < blank || vb < blank {
 		return 0, false
 	}
 	return (sab/n - ma*mb) / math.Sqrt(va*vb), true

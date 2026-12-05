@@ -103,7 +103,7 @@ func main() {
 	if store.align {
 		go store.seedSlants()
 	}
-	go store.scoreUnscored()
+	go store.rescoreStale()
 
 	// Start background cleanup workers (no-ops when their day threshold is 0).
 	startGarbageCleanup(store, *outputDir, *cleanupGarbageDays)

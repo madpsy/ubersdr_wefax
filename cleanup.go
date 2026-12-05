@@ -1,17 +1,19 @@
+package main
+
 // ---------------------------------------------------------------------------
 // Background cleanup workers
 //
 // Two independent goroutines run every 5 minutes and delete images from
 // disk, their thumbnails, and their JSON sidecars:
 //
-//	startGarbageCleanup  — removes images classed as garbage (quality.go)
-//	                       once they are older than the configured age.
-//	                       Controlled by CLEANUP_GARBAGE_DAYS (default 7).
+//   startGarbageCleanup  — removes images classed as garbage (quality.go)
+//                          once they are older than the configured age.
+//                          Controlled by CLEANUP_GARBAGE_DAYS (default 7).
 //
-//	startAgeCleanup      — removes ALL images regardless of quality once
-//	                       they are older than the configured age.  Acts as
-//	                       a general-purpose retention limit.
-//	                       Controlled by CLEANUP_ALL_DAYS (default 30).
+//   startAgeCleanup      — removes ALL images regardless of quality once
+//                          they are older than the configured age.  Acts as
+//                          a general-purpose retention limit.
+//                          Controlled by CLEANUP_ALL_DAYS (default 30).
 //
 // Setting either variable to 0 disables that worker entirely.
 //
@@ -23,7 +25,6 @@
 // 2.4 dB.  Their CLEANUP_PARTIAL_DAYS and CLEANUP_SNR_DAYS settings are now
 // ignored.
 // ---------------------------------------------------------------------------
-package main
 
 import (
 	"encoding/json"

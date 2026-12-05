@@ -55,8 +55,15 @@
     <!-- ── Left: gallery of completed images ── -->
     <div id="gallery-panel">
       <div id="gallery-header">
-        <span id="gallery-title">Received Images</span>
-        <span id="gallery-count"></span>
+        <div id="gallery-header-row">
+          <span id="gallery-title">Received Images</span>
+          <span id="gallery-count"></span>
+        </div>
+        <select id="quality-filter" title="Which pictures to show, by how much of each is chart rather than noise">
+          <option value="partial">Partly readable and better</option>
+          <option value="good">Good only</option>
+          <option value="garbage">All, including garbage</option>
+        </select>
       </div>
       <div id="gallery-grid">
         <!-- day-group divs injected here -->

@@ -77,6 +77,13 @@ type imageRecord struct {
 	AlignPPM    float64  `json:"align_ppm,omitempty"`
 	MeasuredPPM *float64 `json:"measured_ppm,omitempty"`
 	Phasing     string   `json:"phasing,omitempty"`
+
+	// Quality is how much of the picture is chart rather than noise, 0 to 1,
+	// and QualityClass the class it falls in (garbage, partial or good); see
+	// quality.go.  Absent until scored: images saved before scoring existed
+	// are scored in the background at startup.
+	Quality      *float64 `json:"quality,omitempty"`
+	QualityClass string   `json:"quality_class,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -235,13 +242,22 @@ func (s *imageStore) add(rec *imageRecord) {
 	s.mu.Unlock()
 }
 
-// list returns a copy of all records (newest first), optionally filtered by label.
-func (s *imageStore) list(label string, limit, offset int) []*imageRecord {
+// list returns a copy of all records (newest first), optionally filtered by
+// label and by the lowest quality class to include ("" for all).  A record
+// not yet scored is always included.
+func (s *imageStore) list(label, minQuality string, limit, offset int) []*imageRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	minRank := 0
+	if minQuality != "" {
+		minRank = qualityRank(minQuality)
+	}
 	var out []*imageRecord
 	for _, r := range s.records {
 		if label != "" && r.Label != label {
+			continue
+		}
+		if r.QualityClass != "" && qualityRank(r.QualityClass) < minRank {
 			continue
 		}
 		out = append(out, r)
@@ -322,6 +338,9 @@ func saveImage(img *inProgressImage, store *imageStore, hub *sseHub) error {
 			img.label, al.ppm, measured, al.shift, img.phasing)
 	}
 
+	quality := chartQuality(img.rows)
+	log.Printf("[saveImage] quality %s: %.2f (%s)", img.label, quality, qualityClass(quality))
+
 	// Build grayscale PNG.
 	gray := image.NewGray(image.Rect(0, 0, width, height))
 	for y, row := range img.rows {
@@ -375,22 +394,12 @@ func saveImage(img *inProgressImage, store *imageStore, hub *sseHub) error {
 		AlignPPM:      al.ppm,
 		MeasuredPPM:   al.measuredPPM,
 		Phasing:       img.phasing,
+		Quality:       &quality,
+		QualityClass:  qualityClass(quality),
 	}
 
-	// Write JSON sidecar atomically: marshal → temp file → rename, so a
-	// mid-write kill never leaves a zero-byte or truncated sidecar.
-	jsonPath := filepath.Join(store.outputDir, base+".json")
-	jdata, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		log.Printf("[saveImage] marshal json: %v", err)
-	} else {
-		tmpPath := jsonPath + ".tmp"
-		if err := os.WriteFile(tmpPath, jdata, 0o644); err != nil {
-			log.Printf("[saveImage] write json tmp: %v", err)
-		} else if err := os.Rename(tmpPath, jsonPath); err != nil {
-			log.Printf("[saveImage] rename json: %v", err)
-			_ = os.Remove(tmpPath)
-		}
+	if err := writeSidecar(filepath.Join(store.outputDir, base+".json"), rec); err != nil {
+		log.Printf("[saveImage] %v", err)
 	}
 
 	store.add(rec)
@@ -403,6 +412,79 @@ func saveImage(img *inProgressImage, store *imageStore, hub *sseHub) error {
 	})
 
 	return nil
+}
+
+// writeSidecar writes rec's JSON sidecar atomically: marshal → temp file →
+// rename, so a mid-write kill never leaves a zero-byte or truncated sidecar.
+func writeSidecar(jsonPath string, rec *imageRecord) error {
+	jdata, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal json: %w", err)
+	}
+	tmpPath := jsonPath + ".tmp"
+	if err := os.WriteFile(tmpPath, jdata, 0o644); err != nil {
+		return fmt.Errorf("write json tmp: %w", err)
+	}
+	if err := os.Rename(tmpPath, jsonPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename json: %w", err)
+	}
+	return nil
+}
+
+// scoreUnscored scores the quality of saved images that have none yet (saved
+// before scoring existed) and rewrites their sidecars.  It reads every such
+// PNG, so the caller runs it in the background.  Records are replaced rather
+// than changed, since the API may be encoding the old ones meanwhile.
+func (s *imageStore) scoreUnscored() {
+	s.mu.RLock()
+	var todo []*imageRecord
+	for _, r := range s.records {
+		if r.Quality == nil {
+			todo = append(todo, r)
+		}
+	}
+	s.mu.RUnlock()
+	if len(todo) == 0 {
+		return
+	}
+
+	counts := map[string]int{}
+	for _, old := range todo {
+		rows, err := readGrayRows(filepath.Join(s.outputDir, old.Filename))
+		if err != nil {
+			continue
+		}
+		q := chartQuality(rows)
+		rec := *old
+		rec.Quality = &q
+		rec.QualityClass = qualityClass(q)
+
+		s.mu.Lock()
+		cur, live := s.byID[rec.ID]
+		live = live && cur == old
+		if live {
+			s.byID[rec.ID] = &rec
+			for i, r := range s.records {
+				if r == old {
+					s.records[i] = &rec
+					break
+				}
+			}
+		}
+		s.mu.Unlock()
+		if !live {
+			continue // deleted meanwhile; do not write its sidecar back
+		}
+		counts[rec.QualityClass]++
+
+		jsonPath := filepath.Join(s.outputDir, strings.TrimSuffix(rec.Filename, ".png")+".json")
+		if err := writeSidecar(jsonPath, &rec); err != nil {
+			log.Printf("[quality] %s: %v", rec.Filename, err)
+		}
+	}
+	log.Printf("[quality] scored %d saved images: %d good, %d partly readable, %d garbage",
+		counts[qualityClassGood]+counts[qualityClassPartial]+counts[qualityClassGarbage], counts[qualityClassGood], counts[qualityClassPartial], counts[qualityClassGarbage])
 }
 
 // saveThumbnail writes a downscaled grayscale PNG.

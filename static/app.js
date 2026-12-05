@@ -192,6 +192,25 @@ let galleryOffset = 0;
 const GALLERY_PAGE = 50;
 let galleryExhausted = false;
 
+// Quality filter: the lowest quality class the gallery shows. Pictures not yet
+// scored are always shown. See quality.go for how a picture is scored.
+const QUALITY_STORAGE_KEY = 'wefax-quality-filter';
+const QUALITY_RANK = { garbage: 0, partial: 1, good: 2 };
+const QUALITY_NAME = { garbage: 'Garbage', partial: 'Partly readable', good: 'Good' };
+let qualityFilter = (k => (k in QUALITY_RANK ? k : 'partial'))(localStorage.getItem(QUALITY_STORAGE_KEY));
+
+function passesQualityFilter(rec) {
+  if (!rec.quality_class || !(rec.quality_class in QUALITY_RANK)) return true;
+  return QUALITY_RANK[rec.quality_class] >= QUALITY_RANK[qualityFilter];
+}
+
+// qualityLabelHTML: the coloured class-and-score label, or '' if unscored.
+function qualityLabelHTML(rec) {
+  if (rec.quality == null || !(rec.quality_class in QUALITY_NAME)) return '';
+  return `<span class="quality-label quality-${rec.quality_class}" title="Share of the picture that is chart rather than noise">` +
+    `${QUALITY_NAME[rec.quality_class]} · ${rec.quality.toFixed(2)}</span>`;
+}
+
 // Live canvas
 let liveCanvas = null;
 let liveCtx = null;
@@ -492,7 +511,7 @@ function resetGallery() {
 
 async function loadMoreImages() {
   if (galleryExhausted) return;
-  const params = new URLSearchParams({ limit: GALLERY_PAGE, offset: galleryOffset });
+  const params = new URLSearchParams({ limit: GALLERY_PAGE, offset: galleryOffset, quality: qualityFilter });
   if (activeLabel) params.set('label', activeLabel);
   const isFirstLoad = autoSelectAfterLoad;
   autoSelectAfterLoad = false; // consume the flag
@@ -616,6 +635,7 @@ function buildThumbCard(rec) {
       <div class="thumb-freq">${fmtFreq(rec.freq_hz)}</div>
       <div class="thumb-time">${fmtTime(rec.saved_at)}</div>
       <div class="thumb-size">${rec.width}×${rec.lines}px</div>
+      ${qualityLabelHTML(rec)}
     </div>`;
 
   card.addEventListener('click', () => selectRecord(rec.id));
@@ -625,6 +645,18 @@ function buildThumbCard(rec) {
 // ---------------------------------------------------------------------------
 // Infinite scroll — load more images when the sentinel enters the viewport.
 // ---------------------------------------------------------------------------
+
+(function initQualityFilter() {
+  const sel = document.getElementById('quality-filter');
+  if (!sel) return;
+  sel.value = qualityFilter;
+  sel.addEventListener('change', () => {
+    qualityFilter = sel.value in QUALITY_RANK ? sel.value : 'partial';
+    localStorage.setItem(QUALITY_STORAGE_KEY, qualityFilter);
+    resetGallery();
+    loadMoreImages();
+  });
+})();
 
 (function initInfiniteScroll() {
   const sentinel = document.getElementById('gallery-sentinel');
@@ -834,6 +866,7 @@ function selectRecord(id) {
     <tr><th>Duration</th><td>${fmtDuration(rec.started_at, rec.saved_at)}</td></tr>
     <tr><th>Size</th><td>${rec.width} × ${rec.lines} px</td></tr>
     <tr><th>Lines</th><td>${rec.lines != null ? rec.lines : '—'}</td></tr>
+    <tr><th>Quality</th><td>${qualityLabelHTML(rec) || '—'}</td></tr>
     ${snrRow}`;
 
   // SNR quality bar — drawn into #detail-snr-bar beside the image.
@@ -1156,6 +1189,7 @@ function connectSSE() {
     }
 
     if (activeLabel && rec.label !== activeLabel) return;
+    if (!passesQualityFilter(rec)) return;
     // Prepend to gallery.
     galleryRecords.unshift(rec);
     prependThumbCard(rec);

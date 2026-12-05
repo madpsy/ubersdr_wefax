@@ -324,7 +324,7 @@ func startHTTPServer(addr string, store *imageStore, hub *sseHub, channels []*we
 	mux.Handle("/images/", http.StripPrefix("/images/", http.FileServer(http.Dir(store.outputDir))))
 
 	// -----------------------------------------------------------------------
-	// GET /api/images?label=&limit=50&offset=0
+	// GET /api/images?label=&quality=&limit=50&offset=0
 	// -----------------------------------------------------------------------
 	mux.HandleFunc("/api/images", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -338,8 +338,16 @@ func startHTTPServer(addr string, store *imageStore, hub *sseHub, channels []*we
 			limit = 50
 		}
 		offset, _ := strconv.Atoi(q.Get("offset"))
+		// quality: the lowest class to include (garbage, partial or good);
+		// absent or anything else includes all.
+		minQuality := q.Get("quality")
+		switch minQuality {
+		case qualityClassGarbage, qualityClassPartial, qualityClassGood:
+		default:
+			minQuality = ""
+		}
 
-		recs := store.list(label, limit, offset)
+		recs := store.list(label, minQuality, limit, offset)
 		// Pre-encode to a buffer so that a NaN/Inf in any record's SNR fields
 		// returns a proper HTTP 500 instead of a truncated response body.
 		payload := map[string]interface{}{

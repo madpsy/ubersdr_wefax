@@ -118,6 +118,7 @@ type WEFAXDecoder struct {
 	imgData      []uint8
 	outImage     []uint8
 	imageLine    int
+	chartLines   int // picture lines since the last honoured START
 	imageColors  int
 	height       int
 	imgPos       int
@@ -469,12 +470,18 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 				// Ignore it completely: do NOT reset phasing state and do NOT send a
 				// START signal upstream (which would cause the in-progress image to be
 				// discarded or prematurely saved).
-				if d.autoStart && d.autoStarted {
+				//
+				// Except once the chart has run past maxSaveRows: by then the
+				// channel has force-saved it, so the STOP was lost (or the START
+				// was false) and nothing is in progress to protect.  Ignoring this
+				// START would throw away the whole of the next chart.
+				if d.autoStart && d.autoStarted && d.chartLines < maxSaveRows {
 					log.Printf("[WEFAX] Ignoring spurious START detection at line %d (already decoding)", d.imageLine)
 					// fall through — do nothing
 				} else {
 					// Genuine START: either autoStart is disabled, or we were waiting
 					// for a START after a STOP (autoStarted==false).
+					d.chartLines = 0
 					if !d.includeHeadersInImages {
 						d.imageLine = 0
 						d.imgPos = 0
@@ -574,6 +581,7 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 
 		d.imgPos += d.imageWidth * d.imageColors
 		d.imageLine++
+		d.chartLines++
 	}
 }
 

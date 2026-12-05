@@ -10,7 +10,7 @@ package main
 //
 // The transmission follows the layout the decoder expects (which is ACfax's and
 // hamfax's): a 300 Hz START tone, phasing lines that are black with a white
-// pulse straddling the line boundary, the image, a 450 Hz STOP tone, then
+// pulse ending just after the line boundary, the image, a 450 Hz STOP tone, then
 // black. Because the phasing convention is taken from the decoder itself, these
 // tests show how sync degrades with noise; they are not evidence that the
 // convention matches any particular station.
@@ -191,10 +191,12 @@ func (s *faxSim) build(chart [][]uint8, o txOpts) *transmission {
 		tone(300, 5)
 		tx.startEnd = len(v)
 	}
+	// The pulse is 5% of the line, centred lineStartPastPulse before the
+	// line start, as the decoder expects.
 	edge := s.width * 25 / 1000
 	for i := 0; i < o.phasingLines; i++ {
 		line(func(x int) uint8 {
-			if x < edge || x >= s.width-edge {
+			if c := (x + lineStartPastPulse) % s.width; c < edge || c >= s.width-edge {
 				return 255
 			}
 			return 0

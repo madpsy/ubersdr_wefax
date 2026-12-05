@@ -564,6 +564,7 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 				d.phasingSkipData = 0
 				ok = false
 			} else {
+				d.phasingSkipData = d.lineStartFromPulse(d.phasingSkipData)
 				log.Printf("[WEFAX] Phasing detected: skip=%d pixels", d.phasingSkipData)
 			}
 			if d.phasingSum != nil && d.phasingCount > 0 {
@@ -573,6 +574,7 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 				// neither is, the averaged position is still the better guess.
 				var z float64
 				d.phasingSkipData, z = averagedPhasingPosition(d.phasingSum)
+				d.phasingSkipData = d.lineStartFromPulse(d.phasingSkipData)
 				ok = ok || z >= phasingSureZ
 				log.Printf("[WEFAX] Phasing from the average of %d lines: skip=%d samples, pulse %.1f sigma", d.phasingCount, d.phasingSkipData, z)
 			}
@@ -707,6 +709,25 @@ func (d *WEFAXDecoder) faxPhasingLinePosition(image []uint8) int {
 	}
 
 	return (minPos + n/2) % d.samplesPerLine
+}
+
+// lineStartPastPulse is how far each line starts after the centre of the
+// phasing pulse, in picture pixels.
+//
+// The original took the pulse's centre as the line start, which put the
+// stations' left frame about 40 px into the picture with the right-hand edge
+// of the chart wrapped round in front of it.  Measured on 32 phasing runs from
+// GYA and DWD recorded off air, the pulse is 5% of the line (85 to 91 px) and
+// its trailing edge falls 39 to 47 px after its centre; GYA's frame, drawn at
+// the end of the pulse, starts 3 to 5 px before that edge, at 35 to 41 px.
+// 33 px puts that frame 2 to 8 px from the left edge, so none of it wraps to
+// the other side.  DWD's charts have white borders and lose nothing either way.
+const lineStartPastPulse = 33
+
+// lineStartFromPulse turns the pulse's centre, in samples, into the line
+// start.
+func (d *WEFAXDecoder) lineStartFromPulse(centre int) int {
+	return (centre + lineStartPastPulse*d.samplesPerLine/d.imageWidth) % d.samplesPerLine
 }
 
 // decodeImageLine decodes a single image line

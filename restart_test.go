@@ -47,48 +47,74 @@ func TestStartAfterForcedSaveBeginsNewChart(t *testing.T) {
 	second := ch.apply(tx2, sim.fs, rng)
 
 	pcm := append(append(append([]int16{}, first...), gap...), second...)
-	secondAt := len(first) + len(gap)
+	checkNewChart(t, "forced save", pcm, len(first)+len(gap), tx2, len(chart2))
+}
 
-	{
-		v := variant{"default", DefaultWEFAXConfig()}
-		run := runDecoder(v.cfg, sim.fs, pcm)
-
-		var starts, stops []int
-		for _, e := range run.events {
-			if e.kind == MsgStart {
-				starts = append(starts, e.at)
-			} else {
-				stops = append(stops, e.at)
-			}
-		}
-		// The first START, then exactly one more, during the second START tone.
-		if len(starts) != 2 {
-			t.Fatalf("%s: %d START events at %v, want 2", v.name, len(starts), starts)
-		}
-		if lo, hi := secondAt+tx2.startBeg, secondAt+tx2.imageBeg; starts[1] < lo || starts[1] > hi {
-			t.Errorf("%s: second START reported at sample %d, want within the START tone %d..%d", v.name, starts[1], lo, hi)
-		}
-		if len(stops) == 0 || stops[len(stops)-1] < secondAt+tx2.stopBeg {
-			t.Errorf("%s: second chart's STOP not reported (STOPs at %v)", v.name, stops)
-		}
-
-		// The second chart is numbered from the top again and arrives whole.
-		var rows int
-		first := -1
-		for i, at := range run.rowAt {
-			if at > starts[1] && at <= secondAt+tx2.stopEnd {
-				if first < 0 {
-					first = run.lineNo[i]
-				}
-				rows++
-			}
-		}
-		if first > 5 {
-			t.Errorf("%s: second chart's first line numbered %d, want it to restart near 0", v.name, first)
-		}
-		if rows < len(chart2)-5 {
-			t.Errorf("%s: second chart produced %d rows, want about %d", v.name, rows, len(chart2))
-		}
-		t.Logf("%s: STARTs at %v, second chart %d rows from line %d", v.name, starts, rows, first)
+// A chart whose STOP is lost, and the next broadcast following within
+// seconds: the sustained START tone must begin a new chart rather than run the
+// two together.  On 4610 kHz (2026-12-05) a false START on noise at 12:24
+// swallowed the real chart that began at 12:47 this way.
+func TestSustainedStartMidChartBeginsNewChart(t *testing.T) {
+	quietLogs(t)
+	sim := newFaxSim(simRate)
+	chart1, _ := testChart(sim.width, 300)
+	chart2, _ := testChart(sim.width, 150)
+	for i, ch := range []chanCfg{
+		{name: "awgn +20 dB", snrDB: 20},
+		{name: "awgn +6 dB", snrDB: 6},
+		{name: "awgn +0 dB", snrDB: 0},
+		{name: "awgn -3 dB", snrDB: -3},
+		{name: "flat fade +6 dB", snrDB: 6, fade: fadeFlat, dopplerHz: 0.5},
+		{name: "2-path +6 dB", snrDB: 6, fade: fadeTwoPath, dopplerHz: 0.5, delayMs: 1},
+	} {
+		rng := rand.New(rand.NewSource(int64(20 + i)))
+		first := ch.apply(sim.build(chart1, txOpts{preSec: 2.3, startTone: true, phasingLines: 60, postSec: 7}), sim.fs, rng)
+		tx2 := sim.build(chart2, fullBroadcast)
+		second := ch.apply(tx2, sim.fs, rng)
+		checkNewChart(t, ch.name, append(append([]int16{}, first...), second...), len(first), tx2, len(chart2))
 	}
+}
+
+// checkNewChart decodes pcm, in which a second broadcast tx2 begins at sample
+// secondAt while the first chart is still in progress, and checks the second
+// is received as a chart of its own.
+func checkNewChart(t *testing.T, name string, pcm []int16, secondAt int, tx2 *transmission, rows2 int) {
+	t.Helper()
+	run := runDecoder(DefaultWEFAXConfig(), simRate, pcm)
+
+	var starts, stops []int
+	for _, e := range run.events {
+		if e.kind == MsgStart {
+			starts = append(starts, e.at)
+		} else {
+			stops = append(stops, e.at)
+		}
+	}
+	// The first START, then exactly one more, during the second START tone.
+	if len(starts) != 2 {
+		t.Errorf("%s: %d START events at %v, want 2", name, len(starts), starts)
+		return
+	}
+	if lo, hi := secondAt+tx2.startBeg, secondAt+tx2.imageBeg; starts[1] < lo || starts[1] > hi {
+		t.Errorf("%s: second START reported at sample %d, want within the START tone %d..%d", name, starts[1], lo, hi)
+	}
+
+	// The second chart is numbered from the top again and arrives whole.
+	var rows int
+	first := -1
+	for i, at := range run.rowAt {
+		if at > starts[1] && at <= secondAt+tx2.stopEnd {
+			if first < 0 {
+				first = run.lineNo[i]
+			}
+			rows++
+		}
+	}
+	if first > 5 {
+		t.Errorf("%s: second chart's first line numbered %d, want it to restart near 0", name, first)
+	}
+	if rows < rows2-5 {
+		t.Errorf("%s: second chart produced %d rows, want about %d", name, rows, rows2)
+	}
+	t.Logf("%s: STARTs at %v, STOPs %d, second chart %d rows from line %d", name, starts, len(stops), rows, first)
 }

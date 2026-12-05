@@ -119,6 +119,7 @@ type WEFAXDecoder struct {
 	outImage     []uint8
 	imageLine    int
 	chartLines   int // picture lines since the last honoured START
+	startRun     int // consecutive lines typed as START, up to this one
 	imageColors  int
 	height       int
 	imgPos       int
@@ -413,6 +414,10 @@ func (d *WEFAXDecoder) processSamples(samps []int16, resultChan chan<- []byte) {
 	d.fi -= float64(len(samps))
 }
 
+// startRunNewChart is how many consecutive lines of START tone begin a new
+// chart even while one is in progress.  See decodeFaxLine.
+const startRunNewChart = 4
+
 // decodeFaxLine decodes a single fax line
 func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 	const phasingSkipLines = 2
@@ -455,6 +460,11 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 		}
 	}
 	d.lastType = lineType
+	if lineType == HeaderStart {
+		d.startRun++
+	} else {
+		d.startRun = 0
+	}
 
 	if lineType != HeaderImage {
 		leewayLines := 4
@@ -471,11 +481,23 @@ func (d *WEFAXDecoder) decodeFaxLine(resultChan chan<- []byte) {
 				// START signal upstream (which would cause the in-progress image to be
 				// discarded or prematurely saved).
 				//
-				// Except once the chart has run past maxSaveRows: by then the
-				// channel has force-saved it, so the STOP was lost (or the START
-				// was false) and nothing is in progress to protect.  Ignoring this
-				// START would throw away the whole of the next chart.
-				if d.autoStart && d.autoStarted && d.chartLines < maxSaveRows {
+				// Except in two cases, where ignoring it would throw away the whole
+				// of the next chart:
+				//
+				//   - The tone has held for startRunNewChart lines.  Picture and
+				//     noise never do that: over nine hours of off-air audio the
+				//     longest false run was 2 lines, while real START tones ran 6
+				//     to 15 (5 at the least on deep synthetic fades).  So the STOP
+				//     before it was lost, or the chart in progress began with a
+				//     false START, and a new chart is starting.
+				//   - The chart has run past maxSaveRows.  The channel has then
+				//     force-saved it, and nothing is in progress to protect.
+				//
+				// The first needs the robust detector; the original one's runs
+				// were never measured, and it stays as it was for comparison.
+				newChart := d.chartLines >= maxSaveRows ||
+					(d.tones != nil && d.chartLines > 0 && d.startRun == startRunNewChart)
+				if d.autoStart && d.autoStarted && !newChart {
 					log.Printf("[WEFAX] Ignoring spurious START detection at line %d (already decoding)", d.imageLine)
 					// fall through — do nothing
 				} else {
